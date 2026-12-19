@@ -1,0 +1,5 @@
+requests>=2.31
+gtfs-realtime-bindings>=1.0
+duckdb>=1.1
+tzdata
+pytest>=8

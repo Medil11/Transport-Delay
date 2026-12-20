@@ -4,6 +4,7 @@ import zipfile
 
 import pytest
 import requests
+from confluent_kafka import Consumer, Producer, TopicPartition
 from google.transit import gtfs_realtime_pb2
 
 import collector
@@ -81,3 +82,35 @@ def test_bad_timetable_is_never_published(raw, body):
     session = FakeSession({"u": (200, body, {"Last-Modified": "Sat, 19 Dec 2026 05:49:27 GMT"})})
     assert not collector.attempt(collector.save_timetable, session, "helsinki", "u")
     assert not list(raw.rglob("*.zip"))
+
+
+def test_each_new_snapshot_is_published_once(monkeypatch):
+    monkeypatch.setattr(collector, "CITIES", {"helsinki": {"live": {"trip_updates": "u"}}})
+    producer = Producer({"bootstrap.servers": "unused", "test.mock.num.brokers": 1})  # a broker simulated in memory
+    for timestamp in (1797676915, 1797676915, 1797676945):
+        assert collector.collect_live(FakeSession({"u": (200, feed(timestamp), {})}), producer)
+    assert producer.flush(10) == 0
+    metadata = producer.list_topics("transit.trip_updates", timeout=10)
+    servers = ",".join(f"{broker.host}:{broker.port}" for broker in metadata.brokers.values())
+    consumer = Consumer({"bootstrap.servers": servers, "group.id": "test", "auto.offset.reset": "earliest",
+                         "enable.partition.eof": True})
+    partitions = metadata.topics["transit.trip_updates"].partitions
+    consumer.assign([TopicPartition("transit.trip_updates", number, 0) for number in partitions])
+    received, finished = [], 0
+    while finished < len(partitions):
+        message = consumer.poll(10)
+        assert message is not None, "timed out"
+        if message.error():
+            finished += 1  # end of this partition
+        else:
+            received.append((message.key(), lzma.decompress(message.value())))
+    consumer.close()
+    assert received == [(b"helsinki", feed(1797676915)), (b"helsinki", feed(1797676945))]
+
+
+def test_kafka_being_down_does_not_lose_the_raw_file(raw):
+    producer = Producer({"bootstrap.servers": "127.0.0.1:1", "message.timeout.ms": 200})
+    session = FakeSession({"u": (200, feed(), {})})
+    assert collector.attempt(collector.save_live, session, "helsinki", "trip_updates", "u", producer)
+    assert len(saved(raw)) == 1
+    producer.flush(5)

@@ -1,0 +1,6 @@
+# A single local Kafka broker. Messages are disposable: data/raw is the permanent history.
+services:
+  kafka:
+    image: apache/kafka:4.3.2
+    ports:
+      - "127.0.0.1:9092:9092"

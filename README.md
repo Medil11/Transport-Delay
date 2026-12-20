@@ -49,4 +49,17 @@ duckdb.sql("""
 """).show()
 ```
 
+## Kafka (optional)
+
+With `KAFKA_SERVERS` set, the collector also publishes each new snapshot to `transit.vehicle_positions` and
+`transit.trip_updates`. The key is the city, and the value is the same xz data as the raw file. The raw file is always
+saved first, so Kafka being down never loses data. Needs Docker.
+
+```powershell
+docker compose up -d
+$env:KAFKA_SERVERS = "localhost:9092"
+.venv\Scripts\python collector.py
+docker compose exec kafka /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092   # messages per topic
+```
+
 Source: [HSL GTFS-RT](https://hsldevcom.github.io/gtfs_rt).

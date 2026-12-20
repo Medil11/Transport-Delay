@@ -53,12 +53,14 @@ def find_snapshots(city, day, start):
     return sorted((path for path in paths if first <= path.name[:16] <= last), key=lambda path: path.name)
 
 
-def last_updates(snapshots, day):
+def parse(data):
+    return gtfs_realtime_pb2.FeedMessage.FromString(lzma.decompress(data))
+
+
+def last_updates(messages, day):
     """The last update seen for each trip. HSL keeps passed stops in it, so it holds the whole trip."""
     trips = {}
-    for path in snapshots:
-        message = gtfs_realtime_pb2.FeedMessage()
-        message.ParseFromString(lzma.decompress(path.read_bytes()))
+    for message in messages:
         for entity in message.entity:
             trip = entity.trip_update.trip
             if trip.start_date == f"{day:%Y%m%d}":
@@ -104,7 +106,7 @@ SELECT *,
 FROM stop WINDOW trip AS (PARTITION BY trip_id, midnight)
 """
 MATCHED = """
-CREATE TEMP TABLE matched AS
+CREATE OR REPLACE TEMP TABLE matched AS
 SELECT route_id, direction_id, start, any_value(trip_id) AS trip_id
 FROM (SELECT DISTINCT route_id, direction_id, start, trip_id, midnight FROM planned)
 SEMI JOIN seen USING (route_id, direction_id, start)
@@ -143,40 +145,58 @@ def load_active_services(con, days):
             )""", {"day": f"{day:%Y%m%d}", "start": start})
 
 
+def read_zone(timetable):
+    with zipfile.ZipFile(timetable) as archive, archive.open("agency.txt") as file:
+        return ZoneInfo(next(csv.DictReader(io.TextIOWrapper(file, "utf-8-sig")))["agency_timezone"])
+
+
+def load_timetable(timetable, day):
+    """A database with every trip planned for one service day, ready for write_delays."""
+    zone = read_zone(timetable)
+    con = duckdb.connect()
+    with zipfile.ZipFile(timetable) as archive, tempfile.TemporaryDirectory() as folder:
+        for name in TIMETABLE_FILES:
+            table = con.read_csv(archive.extract(f"{name}.txt", folder), header=True, delimiter=",", quotechar='"',
+                                 escapechar='"', all_varchar=True)
+            # stop_times is over 1 GB and only read once, the others are still needed when the files are gone
+            table.create_view(name) if name == "stop_times" else table.create(name)
+        con.execute("""CREATE MACRO secs(clock) AS split_part(clock, ':', 1)::INT * 3600
+                       + split_part(clock, ':', 2)::INT * 60 + split_part(clock, ':', 3)::INT""")
+        yesterday = day - timedelta(1)
+        load_active_services(con, [(day, midnight(day, zone)), (yesterday, midnight(yesterday, zone))])
+        con.execute(PLANNED)
+    return con
+
+
+def write_delays(con, updates, start, path):
+    """Write one row per stop reached in these updates. Returns how many trips matched the timetable."""
+    with tempfile.TemporaryDirectory() as folder:
+        seen = Path(folder) / "seen.csv"
+        write_observed(seen, updates, start)
+        con.execute("DROP TABLE IF EXISTS seen")
+        con.read_csv(str(seen), header=True, delimiter=",", dtype={
+            "route_id": "VARCHAR", "direction_id": "INT", "start": "BIGINT", "stop_id": "VARCHAR",
+            "visit": "BIGINT", "visits": "BIGINT", "arrival": "BIGINT", "departure": "BIGINT"}).create("seen")
+    con.execute(MATCHED)
+    con.sql(DELAYS).write_parquet(str(path))
+    return con.execute("SELECT count(*) FROM matched").fetchone()[0]
+
+
 def build(city, day, force=False):
     """Rebuild one day from raw. Returns its path, or None if there is nothing new."""
     timetable = pick_timetable(city, day)
-    with zipfile.ZipFile(timetable) as archive, tempfile.TemporaryDirectory() as folder:
-        with archive.open("agency.txt") as file:
-            zone = ZoneInfo(next(csv.DictReader(io.TextIOWrapper(file, "utf-8-sig")))["agency_timezone"])
-        start = midnight(day, zone)
-        snapshots = find_snapshots(city, day, start)
-        path = CLEAN / f"city={city}" / f"date={day}" / "delays.parquet"
-        if not snapshots or not force and path.exists() and path.stat().st_mtime > max(
-                snapshot.stat().st_mtime for snapshot in snapshots):
-            return None
-        updates = last_updates(snapshots, day)
-        folder = Path(folder)
-        write_observed(folder / "seen.csv", updates, start)
-        with duckdb.connect() as con:
-            for name in TIMETABLE_FILES:
-                archive.extract(f"{name}.txt", folder)
-                con.read_csv(str(folder / f"{name}.txt"), header=True, delimiter=",", quotechar='"', escapechar='"',
-                             all_varchar=True).create_view(name)
-            con.execute("""CREATE MACRO secs(clock) AS split_part(clock, ':', 1)::INT * 3600
-                           + split_part(clock, ':', 2)::INT * 60 + split_part(clock, ':', 3)::INT""")
-            con.read_csv(str(folder / "seen.csv"), header=True, delimiter=",", dtype={
-                "route_id": "VARCHAR", "direction_id": "INT", "start": "BIGINT", "stop_id": "VARCHAR",
-                "visit": "BIGINT", "visits": "BIGINT", "arrival": "BIGINT", "departure": "BIGINT"}).create("seen")
-            yesterday = day - timedelta(1)
-            load_active_services(con, [(day, start), (yesterday, midnight(yesterday, zone))])
-            con.execute(PLANNED)
-            con.execute(MATCHED)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            partial = path.with_name(path.name + ".partial")
-            con.sql(DELAYS).write_parquet(str(partial))
-            rows = con.execute("SELECT count(*) FROM read_parquet(?)", [str(partial)]).fetchone()[0]
-            matched = con.execute("SELECT count(*) FROM matched").fetchone()[0]
+    start = midnight(day, read_zone(timetable))
+    snapshots = find_snapshots(city, day, start)
+    path = CLEAN / f"city={city}" / f"date={day}" / "delays.parquet"
+    if not snapshots or not force and path.exists() and path.stat().st_mtime > max(
+            snapshot.stat().st_mtime for snapshot in snapshots):
+        return None
+    updates = last_updates((parse(snapshot.read_bytes()) for snapshot in snapshots), day)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".partial")
+    with load_timetable(timetable, day) as con:
+        matched = write_delays(con, updates, start, partial)
+        rows = con.execute("SELECT count(*) FROM read_parquet(?)", [str(partial)]).fetchone()[0]
     os.replace(partial, path)
     canceled = sum(update.trip.schedule_relationship == CANCELED for update in updates.values())
     log.info("%s %s: %d stops reached, %d of %d trips matched, %d canceled, from %d snapshots",

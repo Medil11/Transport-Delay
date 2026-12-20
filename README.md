@@ -1,7 +1,8 @@
 # Transit delays
 
 Which city has the most reliable public transport? This project collects live feeds and measures real delays.
-Today it covers Helsinki: a collector for the raw feeds, and a clean table of real delays.
+Today it covers Helsinki: a collector for the raw feeds, a clean table of real delays, and a
+live table of how late each vehicle is right now.
 
 ## Run
 
@@ -60,6 +61,30 @@ docker compose up -d
 $env:KAFKA_SERVERS = "localhost:9092"
 .venv\Scripts\python collector.py
 docker compose exec kafka /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092   # messages per topic
+```
+
+## Live delays
+
+With Kafka and the collector running, start this in a second window:
+
+```powershell
+.venv\Scripts\python live.py   # until Ctrl+C
+```
+
+It reads `transit.trip_updates` and replaces `data/live/running/city=<city>/delays.parquet` after each snapshot: one row
+per running trip, at the last stop it reached, with the same columns as the delay table plus `snapshot_at`.
+
+- **Same logic as the daily table:** both use the code in `delays.py`, so they cannot disagree on what a delay is.
+- **Catches up at once:** a snapshot holds the full state, so after a stop it skips to the newest one. The daily table
+  still uses every snapshot, from the raw files.
+- **Safe to restart:** its place in Kafka is saved only after the table is written.
+- **Slow first update:** loading the timetable takes about 30 s, once per day. Later updates take about a second.
+
+```python
+import duckdb
+duckdb.sql("""
+    SELECT line, stop_name, delay_seconds FROM 'data/live/running/*/*.parquet' ORDER BY delay_seconds DESC LIMIT 10
+""").show()
 ```
 
 Source: [HSL GTFS-RT](https://hsldevcom.github.io/gtfs_rt).

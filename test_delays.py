@@ -105,6 +105,21 @@ def test_ambiguous_removed_and_canceled_trips_are_left_out(start, canceled):
     assert rows() == []
 
 
+def test_departure_delay_is_kept_except_at_the_last_stop():
+    stops = [("A", at("11:50:00"), at("12:01:00"), True), ("B", at("12:08:00"), at("12:10:30"), True),
+             ("C", at("12:18:00"), at("12:25:00"), True)]
+    snapshot("20261219T103000Z", ("12:00:00", stops, False))
+    table = duckdb.read_parquet(str(delays.build("x", SATURDAY)))
+    assert table.project("delay_seconds, departure_delay_seconds").fetchall() == [(60, 60), (-120, 30), (-120, None)]
+
+
+def test_canceled_trips_are_listed():
+    snapshot("20261219T103000Z", ("12:00:00", [], True), ("13:00:00", [], False))
+    delays.build("x", SATURDAY)
+    path = delays.CLEAN.parent / "canceled_trips/city=x/date=2026-12-19/trips.parquet"
+    assert duckdb.read_parquet(str(path)).project("line, epoch(trip_start)::BIGINT").fetchall() == [("1", at("12:00:00"))]
+
+
 def test_rebuilds_only_when_there_is_new_data():
     snapshot("20261219T101500Z", ("12:00:00", [("B", at("12:12:00"), at("12:12:00"), True)], False))
     first = rows()

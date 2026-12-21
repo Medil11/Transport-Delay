@@ -100,6 +100,7 @@ WITH stop AS (
 )
 SELECT *,
        min(stop_sequence) OVER trip AS first_sequence,
+       max(stop_sequence) OVER trip AS last_sequence,
        first_value(departure) OVER (trip ORDER BY stop_sequence) AS start,
        row_number() OVER (PARTITION BY trip_id, midnight, stop_id ORDER BY stop_sequence) AS visit,
        count(*) OVER (PARTITION BY trip_id, midnight, stop_id) AS visits
@@ -117,14 +118,17 @@ WITH event AS (
     SELECT p.*,
            -- vehicles wait at the first stop, so only leaving it can be late
            CASE WHEN stop_sequence = first_sequence THEN p.departure ELSE p.arrival END AS planned,
-           CASE WHEN stop_sequence = first_sequence THEN s.departure ELSE s.arrival END AS actual
+           CASE WHEN stop_sequence = first_sequence THEN s.departure ELSE s.arrival END AS actual,
+           -- arriving early is harmless if the vehicle waits, and nobody boards at the last stop
+           CASE WHEN stop_sequence < last_sequence THEN s.departure - p.departure END AS departure_delay
     FROM planned p
     JOIN matched USING (route_id, direction_id, start, trip_id)
     JOIN seen s USING (route_id, direction_id, start, stop_id, visit, visits)
 )
 SELECT route_id, route_short_name AS line, direction_id, trip_id, to_timestamp(start) AS trip_start,
        stop_sequence, stop_id, stop_name,
-       to_timestamp(planned) AS planned_at, to_timestamp(actual) AS actual_at, (actual - planned)::INT AS delay_seconds
+       to_timestamp(planned) AS planned_at, to_timestamp(actual) AS actual_at, (actual - planned)::INT AS delay_seconds,
+       departure_delay::INT AS departure_delay_seconds
 FROM event LEFT JOIN routes USING (route_id) LEFT JOIN stops USING (stop_id)
 WHERE actual IS NOT NULL
 ORDER BY route_id, direction_id, trip_start, stop_sequence
@@ -182,6 +186,16 @@ def write_delays(con, updates, start, path):
     return con.execute("SELECT count(*) FROM matched").fetchone()[0]
 
 
+def write_canceled(con, keys, start, path):
+    con.execute("CREATE TABLE canceled (route_id VARCHAR, direction_id INT, start BIGINT)")
+    if keys:
+        con.executemany("INSERT INTO canceled VALUES (?, ?, ?)",
+                        [(route, direction, start + seconds(clock)) for route, direction, clock in keys])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con.sql("""SELECT route_id, route_short_name AS line, direction_id, to_timestamp(start) AS trip_start
+               FROM canceled LEFT JOIN routes USING (route_id) ORDER BY ALL""").write_parquet(str(path))
+
+
 def build(city, day, force=False):
     """Rebuild one day from raw. Returns its path, or None if there is nothing new."""
     timetable = pick_timetable(city, day)
@@ -194,13 +208,14 @@ def build(city, day, force=False):
     updates = last_updates((parse(snapshot.read_bytes()) for snapshot in snapshots), day)
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + ".partial")
+    canceled = [key for key, update in updates.items() if update.trip.schedule_relationship == CANCELED]
     with load_timetable(timetable, day) as con:
+        write_canceled(con, canceled, start, CLEAN.parent / "canceled_trips" / f"city={city}" / f"date={day}" / "trips.parquet")
         matched = write_delays(con, updates, start, partial)
         rows = con.execute("SELECT count(*) FROM read_parquet(?)", [str(partial)]).fetchone()[0]
     os.replace(partial, path)
-    canceled = sum(update.trip.schedule_relationship == CANCELED for update in updates.values())
     log.info("%s %s: %d stops reached, %d of %d trips matched, %d canceled, from %d snapshots",
-             city, day, rows, matched, len(updates) - canceled, canceled, len(snapshots))
+             city, day, rows, matched, len(updates) - len(canceled), len(canceled), len(snapshots))
     return path
 
 

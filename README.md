@@ -1,8 +1,7 @@
 # Transit delays
 
-Which city has the most reliable public transport? This project collects live feeds and measures real delays.
-Today it covers Helsinki: a collector for the raw feeds, a clean table of real delays, and a
-live table of how late each vehicle is right now.
+Which Helsinki lines can you rely on, and when are they late? This project collects the live feeds, measures real
+delays at every stop, ranks the lines, and shows how late each vehicle is right now.
 
 ## Run
 
@@ -13,6 +12,7 @@ python -m venv .venv
 .venv\Scripts\python collector.py --once   # one round, then exit
 .venv\Scripts\python delays.py              # build the delay table for every day with new data
 .venv\Scripts\python delays.py 2026-12-19   # rebuild one day
+.venv\Scripts\python ranking.py             # rank the lines, after delays.py
 .venv\Scripts\python -m pytest
 ```
 
@@ -35,11 +35,11 @@ Helsinki publishes neither delays nor trip IDs. A delay is the predicted time mi
 
 `data/clean/stop_delays/city=<city>/date=<trip start date>/delays.parquet` has one row per stop a vehicle really reached:
 `route_id`, `line`, `direction_id`, `trip_id`, `trip_start`, `stop_sequence`, `stop_id`, `stop_name`, `planned_at`,
-`actual_at`, `delay_seconds` (negative means early).
+`actual_at`, `delay_seconds` (negative means early), `departure_delay_seconds` (empty at the last stop).
 
 - **Only real events count.** HSL marks them with `uncertainty: 0`. Predictions are left out, even once their time has passed.
 - **The first stop uses departure time**, every other stop uses arrival: vehicles wait at the first stop before leaving.
-- **Left out:** canceled trips, and trips that match no timetable trip or more than one. The log counts them.
+- **Left out:** canceled trips (listed in `data/clean/canceled_trips/` instead), and trips that match no timetable trip or more than one. The log counts them.
 - **Safe to rerun:** a day is rebuilt from raw and replaced in one step, so reruns never create duplicates.
 
 ```python
@@ -49,6 +49,17 @@ duckdb.sql("""
     FROM 'data/clean/stop_delays/*/*/*.parquet' GROUP BY line ORDER BY median_delay DESC
 """).show()
 ```
+
+## The line ranking
+
+`data/results/city=<city>/lines.parquet` ranks the lines by their share of stops on time. `hours.parquet` has the same
+numbers for each weekday and hour, on the city's own clock.
+
+- **On time** is our own definition, not an official one: arrives at most 3 minutes late and leaves at most 1 minute early.
+- **Early is about leaving**, because that is what makes people miss it. A vehicle that arrives early and waits is on
+  time, and so is one that reaches its last stop early.
+- **Lines with under 30 trips are left out:** their numbers say more about luck than about the line.
+- **Cancellations are a count**, not a rate: they are too rare to compare lines on.
 
 ## Kafka (optional)
 
